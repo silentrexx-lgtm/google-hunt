@@ -84,9 +84,7 @@ io.on("connection", socket => {
     if (r.submissions.some(s => s.playerId === socket.id)) return reply(ack, { ok: false, error: "You already submitted this round." });
     const url = clean(payload.url || payload.link, 2000);
     if (!/^https?:\/\//i.test(url)) return reply(ack, { ok: false, error: "Enter a valid webpage URL." });
-    const result = await judge(url, r.challenge);
-    const item = { id: String(Date.now()) + socket.id, playerId: socket.id, playerName: p.name, url, verdict: result.status, status: result.status === "UNVERIFIED" ? "unverified" : "checked", explanation: result.explanation, confidence: Math.round(result.confidence * 100), points: result.status === "MATCH" ? 100 : 0 };
-    if (item.points) p.score += item.points;
+    const item = { id: String(Date.now()) + socket.id, playerId: p.id, playerName: p.name, url, verdict: "PENDING", status: "pending", explanation: "Waiting for the host to review this evidence.", confidence: 0, points: 0 };
     r.submissions.push(item); sendRoom(r);
     reply(ack, { ok: true, result: item });
   });
@@ -124,8 +122,12 @@ io.on("connection", socket => {
     const item = r.submissions.find(s => s.id === payload.submissionId);
     if (!item) return reply(ack, { ok: false, error: "Submission not found." });
     const p = r.players.get(item.playerId);
-    if (p) p.score = Math.max(0, p.score + (payload.verdict === "MATCH" ? 100 : item.verdict === "MATCH" ? -100 : 0));
-    item.verdict = payload.verdict; item.points = payload.verdict === "MATCH" ? 100 : 0; item.overridden = true;
+    const previousPoints = Number(item.points) || 0;
+    const nextPoints = payload.verdict === "MATCH" ? 100 : 0;
+    if (p) p.score = Math.max(0, p.score - previousPoints + nextPoints);
+    item.verdict = payload.verdict; item.status = "reviewed"; item.points = nextPoints;
+    item.explanation = payload.verdict === "MATCH" ? "Approved by the host." : "Rejected by the host.";
+    item.overridden = true;
     sendRoom(r); reply(ack, { ok: true });
   });
   socket.on("disconnect", () => {
