@@ -4,7 +4,7 @@ const http = require("http");
 const { Server } = require("socket.io");
 
 const app = express();
-app.get("/health", (_req, res) => res.json({ ok: true, service: "google-hunt" }));
+app.get("/health", (_req, res) => res.json({ ok: true, service: "google-hunt", aiConfigured: Boolean(process.env.OPENAI_API_KEY) }));
 app.get("/", (_req, res) => res.type("text").send("GOOGLE HUNT backend is running."));
 const server = http.createServer(app);
 const io = new Server(server, { cors: { origin: "*" }, pingInterval: 25000, pingTimeout: 20000 });
@@ -134,29 +134,61 @@ io.on("connection", socket => {
   });
 });
 async function judge(url, challenge) {
-  if (!process.env.OPENAI_API_KEY) return { status: "UNVERIFIED", explanation: "AI judging is not configured on the server.", confidence: 0 };
+  if (!process.env.OPENAI_API_KEY) return { status: "UNVERIFIED", explanation: "AI judging is not configured. Add OPENAI_API_KEY in Render Environment.", confidence: 0 };
+  const model = process.env.OPENAI_MODEL || "gpt-4o-mini";
   try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 9000);
-    const page = await fetch(url, { signal: controller.signal, headers: { "User-Agent": "GoogleHuntBot/1.0" }, redirect: "follow" });
-    clearTimeout(timeout);
-    if (!page.ok || !(page.headers.get("content-type") || "").includes("text/html")) return { status: "UNVERIFIED", explanation: "The webpage could not be read.", confidence: 0 };
-    const html = (await page.text()).slice(0, 40000).replace(/<script[\s\S]*?<\/script>/gi, " ").replace(/<style[\s\S]*?<\/style>/gi, " ").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").slice(0, 9000);
+    let sourceText = "";
+    let userContent;
+    const parsedUrl = new URL(url);
+    const isYouTube = /(^|\.)youtube\.com$|(^|\.)youtu\.be$/.test(parsedUrl.hostname);
+    const isImage = /\.(png|jpe?g|gif|webp|avif)(\?|#|$)/i.test(parsedUrl.pathname);
+
+    if (isYouTube) {
+      const oembed = "https://www.youtube.com/oembed?url=" + encodeURIComponent(url) + "&format=json";
+      const metaRes = await fetch(oembed, { signal: AbortSignal.timeout(9000) });
+      if (!metaRes.ok) return { status: "UNVERIFIED", explanation: "YouTube did not provide video details for this link.", confidence: 0 };
+      const meta = await metaRes.json();
+      sourceText = "YouTube video title: " + (meta.title || "") + ". Channel: " + (meta.author_name || "") + ".";
+      userContent = "Challenge: " + challenge + "\nURL: " + url + "\n" + sourceText + "\nJudge based on available video title and channel metadata only. If the challenge depends on what happens inside the video and the title does not prove it, choose UNVERIFIED.";
+    } else if (isImage) {
+      userContent = [
+        { type: "text", text: "Challenge: " + challenge + "\nImage URL: " + url + "\nDoes this image visibly satisfy the challenge? Return UNVERIFIED if the image cannot be inspected." },
+        { type: "image_url", image_url: { url, detail: "high" } }
+      ];
+    } else {
+      const page = await fetch(url, { signal: AbortSignal.timeout(10000), headers: { "User-Agent": "Mozilla/5.0 (compatible; GoogleHunt/1.0)" }, redirect: "follow" });
+      if (!page.ok) return { status: "UNVERIFIED", explanation: "The website blocked access or returned an error.", confidence: 0 };
+      const type = page.headers.get("content-type") || "";
+      if (!type.includes("text/html")) return { status: "UNVERIFIED", explanation: "This link is not an HTML page. Submit a direct image link or YouTube link instead.", confidence: 0 };
+      const html = (await page.text()).slice(0, 70000);
+      const title = (html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] || "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+      const description = (html.match(/<meta[^>]+(?:name|property)=["'](?:description|og:description)["'][^>]+content=["']([^"']*)["']/i)?.[1] || "");
+      const body = html.replace(/<script[\s\S]*?<\/script>/gi, " ").replace(/<style[\s\S]*?<\/style>/gi, " ").replace(/<[^>]+>/g, " ").replace(/&nbsp;|&#160;/g, " ").replace(/&amp;/g, "&").replace(/\s+/g, " ").slice(0, 10000);
+      sourceText = "Page title: " + title + "\nDescription: " + description + "\nPage text: " + body;
+      userContent = "Challenge: " + challenge + "\nURL: " + url + "\n" + sourceText;
+    }
+
     const response = await fetch("https://api.openai.com/v1/chat/completions", {
       method: "POST",
       headers: { "Authorization": "Bearer " + process.env.OPENAI_API_KEY, "Content-Type": "application/json" },
-      body: JSON.stringify({ model: process.env.OPENAI_MODEL || "gpt-4o-mini", temperature: 0, messages: [
-        { role: "system", content: "Judge whether webpage text satisfies the challenge. Return only JSON: status (MATCH, NO MATCH, or UNVERIFIED), explanation, confidence (0 to 1). Be conservative." },
-        { role: "user", content: "Challenge: " + challenge + "\nURL: " + url + "\nPage text: " + html }
-      ] })
+      body: JSON.stringify({
+        model, temperature: 0, response_format: { type: "json_object" },
+        messages: [
+          { role: "system", content: "You are the evidence judge for a friendly web scavenger-hunt game. Decide whether the submitted evidence satisfies the challenge. A page whose title and content clearly identify the requested subject is a MATCH. Do not demand exact wording if the meaning clearly matches. Use NO MATCH only when evidence clearly does not match. Use UNVERIFIED when evidence is inaccessible or insufficient. Return JSON with status (MATCH, NO MATCH, or UNVERIFIED), explanation, and confidence from 0 to 1." },
+          { role: "user", content: userContent }
+        ]
+      })
     });
     const data = await response.json();
+    if (!response.ok) return { status: "UNVERIFIED", explanation: "AI service error: " + clean(data.error?.message || ("HTTP " + response.status), 240), confidence: 0 };
     const raw = data.choices?.[0]?.message?.content || "";
-    const parsed = JSON.parse(raw.replace(/```json|\```/g, "").trim());
+    const parsed = JSON.parse(raw);
     const status = ["MATCH", "NO MATCH", "UNVERIFIED"].includes(parsed.status) ? parsed.status : "UNVERIFIED";
-    return { status, explanation: clean(parsed.explanation, 500), confidence: Math.max(0, Math.min(1, Number(parsed.confidence) || 0)) };
-  } catch (_e) {
-    return { status: "UNVERIFIED", explanation: "The page or AI judge could not verify this submission.", confidence: 0 };
+    let explanation = clean(parsed.explanation, 500);
+    if (isYouTube) explanation += " (Judged from YouTube title/channel details, not the full video.)";
+    return { status, explanation, confidence: Math.max(0, Math.min(1, Number(parsed.confidence) || 0)) };
+  } catch (e) {
+    return { status: "UNVERIFIED", explanation: "Could not inspect this link or complete AI judging: " + clean(e.message, 180), confidence: 0 };
   }
 }
 const port = Number(process.env.PORT || 3000);
