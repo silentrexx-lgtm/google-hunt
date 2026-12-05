@@ -20,6 +20,16 @@ function publicRoom(r) {
   };
 }
 function sendRoom(r) { io.to(r.pin).emit("room:update", publicRoom(r)); }
+function advanceRound(r) {
+  const players = [...r.players.values()];
+  if (!players.length) return;
+  const current = players.findIndex(p => p.id === r.hunterId);
+  r.hunterId = players[(current + 1) % players.length]?.id || r.hostId;
+  r.round++;
+  r.challenge = "";
+  r.phase = "challenge";
+  r.submissions = [];
+}
 function reply(ack, value) { if (typeof ack === "function") ack(value); }
 function addPlayer(r, socket, name) {
   const player = { id: socket.id, name: clean(name, 18) || "Player", ready: false, score: 0, connected: true, isHost: socket.id === r.hostId, color: "#b6ff4a" };
@@ -91,16 +101,14 @@ io.on("connection", socket => {
   socket.on("round:next", (_payload, ack) => {
     const r = roomFor(socket);
     if (!r || r.hostId !== socket.id) return reply(ack, { ok: false, error: "Only the host can advance." });
-    const players = [...r.players.values()];
-    const current = players.findIndex(p => p.id === r.hunterId);
-    r.hunterId = players[(current + 1) % players.length]?.id || r.hostId;
-    r.round++; r.challenge = ""; r.phase = "challenge"; r.submissions = [];
+    advanceRound(r);
     sendRoom(r); reply(ack, { ok: true });
   });
   socket.on("host:skip", (_payload, ack) => {
     const r = roomFor(socket);
     if (!r || r.hostId !== socket.id) return reply(ack, { ok: false, error: "Only the host can skip." });
-    r.phase = "between"; sendRoom(r); reply(ack, { ok: true });
+    advanceRound(r);
+    sendRoom(r); reply(ack, { ok: true });
   });
   socket.on("host:end", (_payload, ack) => {
     const r = roomFor(socket);
@@ -128,7 +136,11 @@ io.on("connection", socket => {
     item.verdict = payload.verdict; item.status = "reviewed"; item.points = nextPoints;
     item.explanation = payload.verdict === "MATCH" ? "Approved by the host." : "Rejected by the host.";
     item.overridden = true;
-    sendRoom(r); reply(ack, { ok: true });
+    const eligiblePlayers = [...r.players.values()].filter(player => player.id !== r.hunterId);
+    const everyoneSubmitted = eligiblePlayers.length > 0 && eligiblePlayers.every(player => r.submissions.some(submission => submission.playerId === player.id));
+    const everyoneReviewed = everyoneSubmitted && eligiblePlayers.every(player => r.submissions.some(submission => submission.playerId === player.id && submission.status === "reviewed"));
+    if (everyoneReviewed) advanceRound(r);
+    sendRoom(r); reply(ack, { ok: true, advanced: everyoneReviewed });
   });
   socket.on("disconnect", () => {
     const r = roomFor(socket), p = r?.players.get(socket.id);
